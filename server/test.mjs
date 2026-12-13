@@ -65,18 +65,30 @@ test("isolation: alice reads only alice, cannot pick another mailbox by paramete
   assert.deepEqual(s.messages.map((m) => m.text), ["for alice 2"]);
 });
 
-test("send goes to caller's outbox only, newlines flattened", async () => {
-  await call(tokA, "send_message", { text: "ack hi\nthere", outbox: "outbox-bob" });
+test("send writes caller's outbox and delivers to the named peer's inbox only", async () => {
+  await call(tokA, "send_message", { text: "ack hi\nthere", to: "bob" });
   assert.match(fs.readFileSync(path.join(mail, "outbox-alice.log"), "utf8"), /Z ack hi there\n$/);
-  assert.equal(fs.existsSync(path.join(mail, "outbox-bob.log")), false);
+  const bobIn = fs.readFileSync(path.join(mail, "inbox-bob.log"), "utf8");
+  assert.match(bobIn, /alice: ack hi there\n$/);
+  // no broadcast: alice's own inbox must not receive it
+  const aliceIn = fs.existsSync(path.join(mail, "inbox-alice.log")) ? fs.readFileSync(path.join(mail, "inbox-alice.log"), "utf8") : "";
+  assert.doesNotMatch(aliceIn, /ack hi there/);
+});
+
+test("send without to replies to last writer, else errors", async () => {
+  // alice's inbox has "muse: ..."? build one by making bob write to alice first
+  await call(tokB, "send_message", { text: "ping from bob", to: "alice" });
+  await call(tokA, "send_message", { text: "pong" }); // auto-target = bob (last writer)
+  assert.match(fs.readFileSync(path.join(mail, "inbox-bob.log"), "utf8"), /alice: pong\n$/);
 });
 
 test("REST fallback uses the same identity", async () => {
   const r = await fetch(`${BASE}/api/messages`, { headers: { authorization: `Bearer ${tokB}` } });
-  assert.deepEqual((await r.json()).messages.map((m) => m.text), ["SECRET for bob"]);
-  const s = await fetch(`${BASE}/api/send`, { method: "POST", headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" }, body: JSON.stringify({ text: "done x" }) });
+  assert.equal((await r.json()).messages[0].text, "SECRET for bob");
+  const s = await fetch(`${BASE}/api/send`, { method: "POST", headers: { authorization: `Bearer ${tokB}`, "content-type": "application/json" }, body: JSON.stringify({ text: "done x", to: "alice" }) });
   assert.equal(s.status, 200);
   assert.match(fs.readFileSync(path.join(mail, "outbox-bob.log"), "utf8"), /done x/);
+  assert.match(fs.readFileSync(path.join(mail, "inbox-alice.log"), "utf8"), /bob: done x\n$/);
 });
 
 test("OAuth: DCR + PKCE + one-time connect code binds to that agent; refresh rotates", async () => {

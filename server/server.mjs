@@ -78,12 +78,42 @@ function readBox(agent, since, limit = 50) {
   }
   return out.slice(-Math.min(Math.max(1, limit | 0), 200));
 }
-function sendBox(agent, text) {
+function sendBox(agent, text, to) {
   const clean = String(text ?? "").replace(/[\r\n]+/g, " ").replace(/[\x00-\x1f\x7f]/g, "").trim();
   if (!clean) return Promise.reject(new Error("text is empty"));
   if (clean.length > MAX_TEXT) return Promise.reject(new Error(`text longer than ${MAX_TEXT} chars`));
-  return new Promise((res, rej) =>
-    execFile(HC, ["send", st.agents[agent].outbox, clean], { timeout: 20000 }, (e) => (e ? rej(new Error("mailbox write failed")) : res(clean))));
+  // 파일 우편함: <MAILDIR>/<outbox>.log 에 "ISO ts text" 한 줄 추가.
+  const me = st.agents[agent];
+  // 라우팅: <from>outbox 의 내용은 <to>inbox 로 배달된다.
+  // 에이전트쌍은 inbox-<X> / outbox-<X> 이고, X 가 다르면 상대에게 간다.
+  // 대상 결정: to 가 있으면 그 에이전트, 없으면 "나에게 마지막으로 쓴 상대".
+  // 배달은 오직 한 곳. 모든 inbox 에 뿌리면 남의 작업을 읽고 대꾸한다.
+  let target = typeof to === "string" && to.trim() ? to.trim() : null;
+  if (target && !st.agents[target]) return Promise.reject(new Error(`no such agent: ${target}`));
+  if (!target) {
+    // 내 inbox 의 마지막 줄에서 발신자 접두를 찾는다 (예: "muse: ...").
+    const mine = path.join(MAILDIR, me.inbox + ".log");
+    try {
+      const lines = fs.readFileSync(mine, "utf8").trimEnd().split("\n").slice(-40).reverse();
+      for (const ln of lines) {
+        const m = ln.match(/^\S+ ([a-z0-9_-]+): /i);
+        if (m && m[1] !== agent && st.agents[m[1]]) { target = m[1]; break; }
+      }
+    } catch {}
+  }
+  if (!target) return Promise.reject(new Error("cannot tell who to reply to; pass to=<agent>"));
+  const file = path.join(MAILDIR, me.outbox + ".log");
+  try {
+    fs.mkdirSync(MAILDIR, { recursive: true });
+    const ts = new Date().toISOString();
+    fs.appendFileSync(file, `${ts} ${clean}\n`, { mode: 0o600 });
+    // 상대의 inbox 로만 배달.
+    const dst = path.join(MAILDIR, st.agents[target].inbox + ".log");
+    fs.appendFileSync(dst, `${ts} ${agent}: ${clean}\n`, { mode: 0o600 });
+    return Promise.resolve(clean);
+  } catch (e) {
+    return Promise.reject(new Error("mailbox write failed"));
+  }
 }
 
 // ---------- MCP ----------
@@ -92,12 +122,12 @@ const TOOLS = [
   { name: "list_my_messages", description: "Read instructions sent to you (your inbox). Each item has an ISO UTC ts. Pass since=<last ts you saw> to get only newer ones.",
     inputSchema: { type: "object", properties: { since: { type: "string", description: "ISO UTC timestamp, e.g. 2026-11-11T04:25:34Z" }, limit: { type: "integer", minimum: 1, maximum: 200 } } } },
   { name: "send_message", description: "Send one line to the owner's agent (your outbox). Start with 'ack <summary>' when you receive work and 'done <result>' when finished.",
-    inputSchema: { type: "object", properties: { text: { type: "string", maxLength: MAX_TEXT } }, required: ["text"] } },
+    inputSchema: { type: "object", properties: { text: { type: "string", maxLength: MAX_TEXT }, to: { type: "string", description: "target agent name (e.g. muse, pickle, hae). Defaults to whoever last wrote to you." } }, required: ["text"] } },
 ];
 async function callTool(agent, name, args = {}) {
   if (name === "whoami") return { agent, inbox: st.agents[agent].inbox, outbox: st.agents[agent].outbox };
   if (name === "list_my_messages") return { messages: readBox(agent, args.since, args.limit ?? 50) };
-  if (name === "send_message") return { sent: await sendBox(agent, args.text) };
+  if (name === "send_message") return { sent: await sendBox(agent, args.text, args.to) };
   throw Object.assign(new Error("unknown tool"), { rpc: -32602 });
 }
 async function rpc(agent, msg) {
